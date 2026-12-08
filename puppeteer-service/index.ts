@@ -22,7 +22,11 @@ const PROXY_HOST = process.env.SCAN_PROXY_HOST ?? "";
 const PROXY_PORT_NUM = Number(process.env.SCAN_PROXY_PORT ?? 823);
 const PROXY_USER = process.env.SCAN_PROXY_USER ?? "";
 const PROXY_PASS = process.env.SCAN_PROXY_PASS ?? "";
-const PROXY_ENABLED = PROXY_HOST !== "";
+// Escape hatch: keep the credentials in .env but browse from the local IP.
+// Useful while a proxy subscription has lapsed, or when the local IP is a
+// residential one that clears a challenge the proxy cannot.
+const PROXY_ENABLED =
+  PROXY_HOST !== "" && (process.env.SCAN_PROXY_ENABLED ?? "true") !== "false";
 
 // When true, skip the Google-search step and navigate to LinkedIn directly.
 // Useful when Google blocks the headless browser with a CAPTCHA.
@@ -33,22 +37,136 @@ const SKIP_GOOGLE_SEARCH = process.env.SKIP_GOOGLE_SEARCH === "true";
 // Fingerprint entropy pools
 // ---------------------------------------------------------------------------
 
-const USER_AGENTS = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-];
-
+// The browser reports its own version, and the user agent must agree with it:
+// Chrome derives its Client Hints (sec-ch-ua, sec-ch-ua-platform) from the UA it
+// sends, so a UA claiming a different Chrome version — or a different operating
+// system — than the one actually running is itself a bot signal. Hard-coding a
+// version also goes stale the moment Chrome updates.
 const VIEWPORTS = [
   { width: 1920, height: 1080 },
+  { width: 1536, height: 864 },
   { width: 1440, height: 900 },
   { width: 1366, height: 768 },
-  { width: 1280, height: 800 },
 ];
+
+const DEFAULT_CHROME_VERSION = "131.0.0.0";
+
+// userAgentFor builds a Windows Chrome user agent from the browser's real version.
+function userAgentFor(browserVersion: string): string {
+  const match = browserVersion.match(/Chrome\/(\d+\.\d+\.\d+\.\d+)/);
+  const version = match ? match[1] : DEFAULT_CHROME_VERSION;
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
+}
 
 function pickRandom<T>(arr: T[]): T {
   return arr[Math.floor(Math.random() * arr.length)]!;
+}
+
+// Titles Cloudflare's interstitial uses. A page still showing one of these has
+// not finished its bot check, so its HTML is not the content we asked for.
+const CHALLENGE_TITLES = [
+  "just a moment",
+  "attention required",
+  "security check",
+  "additional verification",
+  "verifying you are human",
+  "checking your browser",
+];
+
+interface PageState {
+  title: string;
+  url: string;
+  isChallenge: boolean;
+  matchedSelector: boolean;
+}
+
+// pageState reads everything the settle loop needs in one round trip. Each
+// evaluate is bounded by the caller so a mid-navigation page cannot stall it.
+async function pageState(page: Page, waitSelector: string): Promise<PageState | null> {
+  try {
+    return await page.evaluate(
+      ({ selector, titles }) => {
+        const title = (document.title || "").trim();
+        const lower = title.toLowerCase();
+        let matchedSelector = false;
+        if (selector) {
+          try {
+            matchedSelector = !!document.querySelector(selector);
+          } catch {
+            matchedSelector = false;
+          }
+        }
+        const isChallenge =
+          titles.some((t) => lower.includes(t)) ||
+          !!(
+            document.querySelector("#challenge-form") ||
+            document.querySelector("#cf-challenge-running") ||
+            document.querySelector("#cf-box-container") ||
+            document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+          );
+        return { title, url: location.href, isChallenge, matchedSelector };
+      },
+      { selector: waitSelector, titles: CHALLENGE_TITLES },
+    );
+  } catch {
+    return null;
+  }
+}
+
+// settlePage blocks until the page has finished any Cloudflare/Turnstile check
+// and (when waitSelector is given) the expected content is in the DOM.
+//
+// A managed challenge needs a few seconds of JavaScript plus a retry against
+// the origin, so a fixed sleep is not enough: poll instead, then nudge the page
+// with a scroll so lazily-rendered job cards mount.
+async function settlePage(
+  page: Page,
+  opts: { waitSelector?: string; challengeTimeoutMs?: number; settleMs?: number },
+): Promise<{ blocked: boolean; title: string; finalURL: string }> {
+  const waitSelector = opts.waitSelector ?? "";
+  const challengeTimeout = opts.challengeTimeoutMs ?? 25_000;
+  const settleMs = opts.settleMs ?? 1_500;
+
+  const deadline = Date.now() + challengeTimeout;
+  let sawChallenge = false;
+  let last: PageState | null = null;
+
+  while (Date.now() < deadline) {
+    last = await pageState(page, waitSelector);
+    if (!last) break; // navigating — try again next tick
+    if (last.isChallenge) {
+      if (!sawChallenge) {
+        sawChallenge = true;
+        console.log(`[cf] challenge page ("${last.title}") — waiting for it to clear`);
+      }
+      await new Promise((r) => setTimeout(r, 500));
+      continue;
+    }
+    if (!waitSelector || last.matchedSelector) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+
+  if (sawChallenge) {
+    const cleared = last !== null && !last.isChallenge;
+    console.log(cleared ? "[cf] challenge cleared" : "[cf] challenge did NOT clear");
+  }
+
+  // Scroll once to trigger lazy-loaded cards, then let the DOM settle.
+  if (last && !last.isChallenge) {
+    await page
+      .evaluate(() => {
+        window.scrollTo(0, Math.min(1200, document.body.scrollHeight));
+      })
+      .catch(() => {});
+    await new Promise((r) => setTimeout(r, settleMs));
+  }
+
+  const final = (await pageState(page, waitSelector)) ?? last;
+  return {
+    blocked: !!final?.isChallenge,
+    title: final?.title ?? "",
+    finalURL: final?.url ?? page.url(),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -143,8 +261,7 @@ class BrowserPool {
     console.log(`[pool] initialising ${this.size} browser(s)  proxy=${PROXY_ENABLED}  skipGoogle=${SKIP_GOOGLE_SEARCH}`);
     const args = [
       "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
-      "--lang=en-US", "--accept-lang=en-US",
-      "--disable-blink-features=AutomationControlled",
+      "--lang=en-AU", "--accept-lang=en-AU,en",
     ];
     if (PROXY_ENABLED) {
       if (PROXY_USER) {
@@ -165,7 +282,7 @@ class BrowserPool {
     }
     const launches = Array.from({ length: this.size }, () =>
       puppeteer.launch({
-        headless: "new",
+        headless: true,
         ...(CHROME_EXECUTABLE ? { executablePath: CHROME_EXECUTABLE } : {}),
         args,
       }) as Promise<Browser>
@@ -209,20 +326,19 @@ const pool = new BrowserPool(POOL_SIZE);
 
 async function setupPage(browser: Browser): Promise<Page> {
   const page = await browser.newPage();
-  await page.setViewport(pickRandom(VIEWPORTS));
-  const ua = pickRandom(USER_AGENTS);
-  await page.setUserAgent(ua);
-  // Proxy auth is handled by the local relay — no page.authenticate() needed.
-  // Do NOT set a global Referer here: setting Referer=google.com when navigating
-  // TO Google is circular and a known bot signal. Each operation sets its own
-  // Referer via natural link clicks or explicit header overrides.
-  await page.setExtraHTTPHeaders({
-    "Accept-Language": "en-US,en;q=0.9",
-    // Chrome client-hint headers — headless Chrome omits these, making it detectable.
-    "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-  });
+  const viewport = pickRandom(VIEWPORTS);
+  await page.setViewport({ ...viewport, deviceScaleFactor: 1 });
+
+  // Match the UA to the browser that is actually running.
+  const version = await browser.version().catch(() => "");
+  await page.setUserAgent(userAgentFor(version));
+
+  // Do NOT set sec-ch-ua / sec-ch-ua-platform here. Chrome derives its own
+  // Client Hints from the user agent override; setting them again through
+  // setExtraHTTPHeaders emits a SECOND, conflicting header set, and a
+  // duplicated sec-ch-ua is itself a bot signal (Cloudflare never clears).
+  // Also do NOT set a global Referer: a Referer of google.com when navigating
+  // TO Google is circular. Each operation sets its own Referer where needed.
   return page;
 }
 
@@ -661,6 +777,11 @@ interface FetchRequest {
   headers?: Record<string, string>;
   body?: unknown;
   response_type?: "html" | "json";  // default: json
+  // Render options: wait until this CSS selector is in the DOM, and give any
+  // Cloudflare challenge up to challenge_timeout_ms to clear first.
+  wait_for_selector?: string;
+  challenge_timeout_ms?: number;
+  settle_ms?: number;
 }
 
 async function fetchGeneric(req: FetchRequest): Promise<unknown> {
@@ -672,11 +793,26 @@ async function fetchGeneric(req: FetchRequest): Promise<unknown> {
       await page.setExtraHTTPHeaders(req.headers);
     }
 
-    await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    try {
+      await page.goto(req.url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    } catch (e: any) {
+      // A navigation timeout still leaves a usable DOM (Cloudflare interstitials
+      // and SPAs keep connections open). Only genuine navigation errors are fatal.
+      if (!String(e).toLowerCase().includes("timeout")) throw e;
+      console.log(`[fetch] navigation timed out — inspecting what loaded`);
+    }
 
     if (req.response_type === "html") {
-      await new Promise((r) => setTimeout(r, 2_000));
-      return { html: await page.content() };
+      const settled = await settlePage(page, {
+        waitSelector: req.wait_for_selector,
+        challengeTimeoutMs: req.challenge_timeout_ms,
+        settleMs: req.settle_ms,
+      });
+      const html = await page.content();
+      console.log(
+        `[fetch] ${req.url} → title="${settled.title}" blocked=${settled.blocked} bytes=${html.length}`,
+      );
+      return { html, title: settled.title, final_url: settled.finalURL, blocked: settled.blocked };
     }
 
     const bodyText = await page.evaluate(() => document.body.innerText);
