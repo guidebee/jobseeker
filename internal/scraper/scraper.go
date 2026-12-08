@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -1013,8 +1014,14 @@ func indeedJobKey(rawURL string) string {
 // none, so the analysis step can score them.
 //
 // It spends a budget rather than running to completion: each listing costs a
-// page fetch, and a first scan can leave hundreds waiting. Leftovers are picked
-// up by the next run, because a listing with no advert text is never scored.
+// page fetch, and a scan stores far more adverts than one run can cover.
+// Leftovers are picked up by the next run, because a listing with no advert
+// text is never scored.
+//
+// Fetches run on several workers because the cost is network latency, not CPU:
+// SEEK and LinkedIn are plain HTTP, and Indeed's pages queue on the browser
+// service's own pool. Database writes stay on this goroutine — SQLite has a
+// single writer.
 func (s *Scraper) FillMissingDescriptions(userID uint, limit int) (filled int) {
 	if limit <= 0 {
 		return 0
@@ -1033,48 +1040,114 @@ func (s *Scraper) FillMissingDescriptions(userID uint, limit int) (filled int) {
 	if len(jobs) == 0 {
 		return 0
 	}
-	log.Printf("Description backfill: %d listing(s) without advert text", len(jobs))
+	log.Printf("Description backfill: %d listing(s) without advert text, %d worker(s)", len(jobs), descriptionWorkers())
 
 	// Interleave boards so a single board's backlog cannot consume the whole
 	// budget. LinkedIn always carries a backlog — every listing whose
-	// description was rate-limited stays behind — and ordered by id it would
-	// otherwise always be served first, leaving SEEK and Indeed untouched.
+	// description was rate-limited stays behind.
 	jobs = interleaveBySource(jobs)
 
-	failuresBySource := make(map[string]int)
-	for i := range jobs {
-		job := &jobs[i]
+	type fetched struct {
+		job  *database.Job
+		desc string
+		err  error
+	}
 
-		// A board that keeps refusing (challenge, blocked path) would burn the
-		// whole budget, so give up on it for this run and let the rest through.
-		if failuresBySource[job.Source] >= 3 {
+	var (
+		mu      sync.Mutex
+		fails   = make(map[string]int)
+		aborted = make(map[string]bool)
+	)
+	// stopped reports whether a board has refused too often to keep asking.
+	stopped := func(source string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return aborted[source]
+	}
+	record := func(source string, ok bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ok {
+			fails[source] = 0
+			return
+		}
+		fails[source]++
+		if fails[source] >= 3 {
+			aborted[source] = true
+		}
+	}
+
+	work := make(chan *database.Job)
+	results := make(chan fetched)
+
+	var wg sync.WaitGroup
+	for i := 0; i < descriptionWorkers(); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range work {
+				// A board that keeps refusing (challenge, blocked path) would
+				// otherwise burn the whole budget.
+				if stopped(job.Source) {
+					continue
+				}
+				desc, err := s.FetchDescription(job)
+				if err == nil && len(desc) < minAdvertChars {
+					err = fmt.Errorf("advert text too short (%d chars)", len(desc))
+				}
+				record(job.Source, err == nil)
+				if err != nil {
+					results <- fetched{job: job, err: err}
+					continue
+				}
+				results <- fetched{job: job, desc: desc}
+				// Politeness, per worker.
+				time.Sleep(s.delay/2 + time.Duration(rand.Intn(400))*time.Millisecond) //nolint:gosec // jitter only
+			}
+		}()
+	}
+
+	go func() {
+		for i := range jobs {
+			work <- &jobs[i]
+		}
+		close(work)
+		wg.Wait()
+		close(results)
+	}()
+
+	for res := range results {
+		if res.err != nil {
+			log.Printf("Description backfill: %s %s: %v", res.job.Source, res.job.Title, res.err)
 			continue
 		}
-
-		desc, err := s.FetchDescription(job)
-		if err != nil {
-			failuresBySource[job.Source]++
-			log.Printf("Description backfill: %s %s: %v", job.Source, job.Title, err)
-			continue
-		}
-		if len(desc) < minAdvertChars {
-			failuresBySource[job.Source]++
-			log.Printf("Description backfill: %s %s: advert text too short (%d chars)", job.Source, job.Title, len(desc))
-			continue
-		}
-
-		failuresBySource[job.Source] = 0
-		if err := db.Model(job).Update("description", desc).Error; err != nil {
-			log.Printf("Description backfill: cannot save %s: %v", job.Title, err)
+		if err := db.Model(res.job).Update("description", res.desc).Error; err != nil {
+			log.Printf("Description backfill: cannot save %s: %v", res.job.Title, err)
 			continue
 		}
 		filled++
-		fmt.Printf("  Fetched advert text: %s at %s (%d chars)\n", job.Title, job.Company, len(desc))
-
-		time.Sleep(s.delay + time.Duration(rand.Intn(500))*time.Millisecond) //nolint:gosec // jitter only
+		fmt.Printf("  Fetched advert text: %s at %s (%d chars)\n", res.job.Title, res.job.Company, len(res.desc))
 	}
 
 	return filled
+}
+
+// descriptionWorkers is how many advert fetches run at once
+// (SCAN_DESCRIPTION_WORKERS, default 4, clamped to 1..8).
+func descriptionWorkers() int {
+	const def = 4
+	raw := strings.TrimSpace(os.Getenv("SCAN_DESCRIPTION_WORKERS"))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return def
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
 }
 
 // interleaveBySource reorders jobs so that boards take turns: first listing of
