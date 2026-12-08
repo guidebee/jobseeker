@@ -75,6 +75,9 @@ func runScan(cmd *cobra.Command, args []string) {
 	}
 
 	fmt.Println("Starting job scan...")
+	if days := s.MaxAgeDays(); days > 0 {
+		fmt.Printf("Keeping adverts up to %d day(s) old (MAX_JOB_AGE_DAYS)\n", days)
+	}
 
 	var stats []boardStat
 	totalJobs := 0

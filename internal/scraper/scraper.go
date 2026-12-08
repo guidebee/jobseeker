@@ -8,6 +8,9 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +34,9 @@ type Scraper struct {
 	delay      time.Duration
 	httpClient *http.Client
 	fetcher    PageFetcher
+	// maxAgeDays drops adverts older than this before they are stored, and is
+	// also applied as each board's own date filter. 0 disables the cutoff.
+	maxAgeDays int
 }
 
 // PageFetcher renders a page that plain HTTP cannot reach. It is satisfied by
@@ -56,8 +62,32 @@ func NewScraper(delayMs int) *Scraper {
 		httpClient: &http.Client{
 			Timeout: 45 * time.Second,
 		},
+		maxAgeDays: maxJobAgeDays(),
 	}
 }
+
+// DefaultMaxJobAgeDays is how old an advert may be and still be stored. The
+// brief is "a week's ads, two weeks at the outside": a weekly scan that looks
+// back a week covers the gap since the last run, and the two-week bound is the
+// most a stale scan may reach back. Override with MAX_JOB_AGE_DAYS.
+const DefaultMaxJobAgeDays = 7
+
+// maxJobAgeDays reads MAX_JOB_AGE_DAYS (0 disables the cutoff).
+func maxJobAgeDays() int {
+	raw := strings.TrimSpace(os.Getenv("MAX_JOB_AGE_DAYS"))
+	if raw == "" {
+		return DefaultMaxJobAgeDays
+	}
+	days, err := strconv.Atoi(raw)
+	if err != nil || days < 0 {
+		log.Printf("MAX_JOB_AGE_DAYS=%q is not a number of days — using %d", raw, DefaultMaxJobAgeDays)
+		return DefaultMaxJobAgeDays
+	}
+	return days
+}
+
+// MaxAgeDays reports the cutoff in days (0 = no cutoff).
+func (s *Scraper) MaxAgeDays() int { return s.maxAgeDays }
 
 // UseBrowserFetcher enables browser rendering. Passing nil disables it.
 func (s *Scraper) UseBrowserFetcher(f PageFetcher) { s.fetcher = f }
@@ -214,8 +244,138 @@ func resolveURL(baseURL, href string) string {
 }
 
 // ---------------------------------------------------------------------------
+// Advert freshness
+//
+// Each board can filter by date at the URL level, which is much cheaper than
+// fetching a page and throwing most of it away. The boards only offer fixed
+// buckets, so the bucket is always at least as wide as the cutoff, and the
+// exact per-advert date (where the board shows one) is checked afterwards.
+// ---------------------------------------------------------------------------
+
+// seekDateRanges are the buckets SEEK accepts for daterange; it ignores others.
+var seekDateRanges = []int{1, 3, 7, 14, 31}
+
+// indeedFromAges are the buckets Indeed accepts for fromage.
+var indeedFromAges = []int{1, 3, 7, 14}
+
+// closestBucket returns the smallest bucket that covers days (or the widest).
+func closestBucket(days int, buckets []int) int {
+	for _, b := range buckets {
+		if days <= b {
+			return b
+		}
+	}
+	return buckets[len(buckets)-1]
+}
+
+// withDateFilter adds the board's own "posted since" filter to a search URL.
+func withDateFilter(rawURL, board string, days int) string {
+	if days <= 0 {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	switch board {
+	case "seek":
+		q.Set("daterange", strconv.Itoa(closestBucket(days, seekDateRanges)))
+	case "indeed":
+		q.Set("fromage", strconv.Itoa(closestBucket(days, indeedFromAges)))
+	case "linkedin":
+		// f_TPR is "time posted range" in seconds.
+		q.Set("f_TPR", fmt.Sprintf("r%d", days*24*3600))
+	default:
+		return rawURL
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// relativeAgeRe matches the age labels the boards print under a listing:
+// "18m ago", "19h ago", "11d ago", "30d+ ago", "2 weeks ago".
+var relativeAgeRe = regexp.MustCompile(`^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|week|weeks|mo|month|months)\s*\+?\s*ago$`)
+
+// parseRelativeAge turns "11d ago" into a timestamp. Returns nil when the text
+// is not an age the board formats this way.
+func parseRelativeAge(text string, now time.Time) *time.Time {
+	text = strings.ToLower(strings.TrimSpace(text))
+	m := relativeAgeRe.FindStringSubmatch(text)
+	if m == nil {
+		return nil
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return nil
+	}
+
+	var unit time.Duration
+	switch m[2] {
+	case "m", "min", "mins", "minute", "minutes":
+		unit = time.Minute
+	case "h", "hr", "hrs", "hour", "hours":
+		unit = time.Hour
+	case "d", "day", "days":
+		unit = 24 * time.Hour
+	case "w", "wk", "week", "weeks":
+		unit = 7 * 24 * time.Hour
+	default: // month(s)
+		unit = 30 * 24 * time.Hour
+	}
+
+	posted := now.Add(-time.Duration(n) * unit)
+	return &posted
+}
+
+// parseDateOnly parses the date LinkedIn puts in a <time datetime> attribute.
+func parseDateOnly(value string, now time.Time) *time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", value, now.Location()); err == nil {
+		return &t
+	}
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		return &t
+	}
+	return nil
+}
+
+// recentOnly drops listings whose advert is older than the cutoff. Listings the
+// board gave no date for are kept: the board's own date filter already narrowed
+// the page, and dropping them would silently lose results.
+func (s *Scraper) recentOnly(jobs []*database.Job) (kept []*database.Job, dropped int) {
+	if s.maxAgeDays <= 0 || len(jobs) == 0 {
+		return jobs, 0
+	}
+	cutoff := time.Duration(s.maxAgeDays) * 24 * time.Hour
+	now := time.Now()
+
+	kept = make([]*database.Job, 0, len(jobs))
+	for _, job := range jobs {
+		if job.PostedAt != nil && now.Sub(*job.PostedAt) > cutoff {
+			dropped++
+			continue
+		}
+		kept = append(kept, job)
+	}
+	return kept, dropped
+}
+
+// ---------------------------------------------------------------------------
 // SEEK
 // ---------------------------------------------------------------------------
+
+// logAgeFilter applies the freshness cutoff and reports what it dropped.
+func (s *Scraper) logAgeFilter(jobs []*database.Job, board string) []*database.Job {
+	kept, dropped := s.recentOnly(jobs)
+	if dropped > 0 {
+		log.Printf("%s: dropped %d advert(s) older than %d days", board, dropped, s.maxAgeDays)
+	}
+	return kept
+}
 
 // ScrapeSeek scrapes job listings from SEEK.
 //
@@ -223,11 +383,12 @@ func resolveURL(baseURL, href string) string {
 // faster and lighter than a browser. A 403, a challenge page or an empty parse
 // sends the same URL through the browser instead.
 func (s *Scraper) ScrapeSeek(searchURL string) ([]*database.Job, error) {
+	searchURL = withDateFilter(searchURL, "seek", s.maxAgeDays)
 	body, finalURL, status, err := s.httpGet(searchURL, nil)
 	if err == nil && status == http.StatusOK && !looksBlocked(body) {
 		jobs := parseSeekHTML(body, finalURL)
 		if len(jobs) > 0 {
-			return jobs, nil
+			return s.logAgeFilter(jobs, "SEEK"), nil
 		}
 		log.Printf("SEEK: HTTP 200 but no job cards parsed from %s", searchURL)
 	} else if err != nil {
@@ -264,7 +425,7 @@ func (s *Scraper) scrapeSeekViaBrowser(searchURL string) ([]*database.Job, error
 		// counted as a failure.
 		log.Printf("SEEK: rendered page %q has no job cards", page.Title)
 	}
-	return jobs, nil
+	return s.logAgeFilter(jobs, "SEEK"), nil
 }
 
 // parseSeekHTML extracts jobs from a SEEK search results page.
@@ -327,6 +488,9 @@ func parseSeekHTML(html, baseURL string) []*database.Job {
 			})
 		}
 
+		// SEEK prints the age under the card, e.g. "19h ago" or "11d ago".
+		postedAt := parseRelativeAge(card.Find("[data-automation='jobListingDate']").First().Text(), time.Now())
+
 		if title == "" || jobURL == "" {
 			return
 		}
@@ -349,6 +513,7 @@ func parseSeekHTML(html, baseURL string) []*database.Job {
 			Salary:     salary,
 			Status:     "discovered",
 			ExternalID: externalID,
+			PostedAt:   postedAt,
 		}
 		job.JobType = database.DetectJobType(job.Title, job.Salary, job.URL)
 		jobs = append(jobs, job)
@@ -371,7 +536,7 @@ func parseSeekHTML(html, baseURL string) []*database.Job {
 // it keeps refusing, the remaining descriptions are skipped rather than failing
 // the whole board (the analysis step ignores listings with no description).
 func (s *Scraper) ScrapeLinkedIn(searchURL string) ([]*database.Job, error) {
-	apiURL := linkedInSearchToAPI(searchURL)
+	apiURL := linkedInSearchToAPI(withDateFilter(searchURL, "linkedin", s.maxAgeDays))
 	log.Printf("LinkedIn: fetching job list from %s", apiURL)
 
 	jobs, err := s.fetchLinkedInJobList(apiURL)
@@ -403,7 +568,7 @@ func (s *Scraper) ScrapeLinkedIn(searchURL string) ([]*database.Job, error) {
 			log.Printf("LinkedIn: rate limited fetching a description (attempt %d)", throttled)
 			if throttled >= 3 {
 				log.Printf("LinkedIn: still rate limited — keeping %d listings without descriptions", len(jobs)-throttled)
-				return jobs, nil
+				return s.logAgeFilter(jobs, "LinkedIn"), nil
 			}
 			time.Sleep(15 * time.Second)
 		default:
@@ -411,7 +576,7 @@ func (s *Scraper) ScrapeLinkedIn(searchURL string) ([]*database.Job, error) {
 		}
 	}
 
-	return jobs, nil
+	return s.logAgeFilter(jobs, "LinkedIn"), nil
 }
 
 // fetchLinkedInJobList scrapes the seeMoreJobPostings API for job summaries.
@@ -452,6 +617,9 @@ func (s *Scraper) fetchLinkedInJobList(apiURL string) ([]*database.Job, error) {
 			company = strings.TrimSpace(card.Find("a.hidden-nested-link").First().Text())
 		}
 		location := strings.TrimSpace(card.Find("span.job-search-card__location").First().Text())
+		// LinkedIn puts the posting date in <time class="job-search-card__listdate"
+		// datetime="2026-12-04">.
+		postedAt := parseDateOnly(card.Find("time[datetime]").First().AttrOr("datetime", ""), time.Now())
 
 		if title == "" || jobID == "" {
 			return
@@ -470,6 +638,7 @@ func (s *Scraper) fetchLinkedInJobList(apiURL string) ([]*database.Job, error) {
 			Location:   location,
 			Status:     "discovered",
 			ExternalID: "linkedin-" + jobID,
+			PostedAt:   postedAt,
 		}
 		job.JobType = database.DetectJobType(job.Title, job.Salary, job.URL)
 		jobs = append(jobs, job)
@@ -596,6 +765,9 @@ func linkedInJobIDFromExternal(externalID string) string {
 // every search URL, so the browser is the primary transport. Plain HTTP is
 // still tried as a fallback for environments where no browser is configured.
 func (s *Scraper) ScrapeIndeed(searchURL string) ([]*database.Job, error) {
+	// Indeed does not print a per-card date, so its own fromage filter is what
+	// keeps the page inside the cutoff.
+	searchURL = withDateFilter(searchURL, "indeed", s.maxAgeDays)
 	if s.fetcher != nil {
 		page, err := s.fetcher.FetchPage(searchURL, indeedWaitSelector)
 		switch {
@@ -610,7 +782,7 @@ func (s *Scraper) ScrapeIndeed(searchURL string) ([]*database.Job, error) {
 				// rather than a failure.
 				log.Printf("Indeed: rendered page %q has no job cards", page.Title)
 			}
-			return jobs, nil
+			return s.logAgeFilter(jobs, "Indeed"), nil
 		}
 	}
 
@@ -629,7 +801,7 @@ func (s *Scraper) ScrapeIndeed(searchURL string) ([]*database.Job, error) {
 	if len(jobs) == 0 {
 		log.Printf("Indeed: HTTP page had no job cards (empty result or changed markup)")
 	}
-	return jobs, nil
+	return s.logAgeFilter(jobs, "Indeed"), nil
 }
 
 // parseIndeedHTML extracts jobs from an Indeed search results page.

@@ -1,6 +1,12 @@
 package scraper
 
-import "testing"
+import (
+	"net/url"
+	"testing"
+	"time"
+
+	"github.com/guidebee/jobseeker/internal/database"
+)
 
 // These tests cover the transport-independent parsing: the same HTML is fed to
 // the parser whichever way it was fetched (plain HTTP or rendered browser), so
@@ -17,6 +23,7 @@ func TestParseSeekHTML(t *testing.T) {
   <a href="/DataAnnotation-jobs?advertiserid=123">DataAnnotation</a>
   <a href="/ai-engineer-jobs/in-Melbourne-VIC">Melbourne VIC</a>
   <span data-testid="job-salary">$120k - $140k</span>
+  <div data-automation="jobListingDate"><span>2d ago</span></div>
 </article>
 </body></html>`
 
@@ -46,6 +53,12 @@ func TestParseSeekHTML(t *testing.T) {
 	}
 	if job.Source != "seek" {
 		t.Errorf("source = %q", job.Source)
+	}
+	if job.PostedAt == nil {
+		t.Fatal("PostedAt was not parsed from \"2d ago\"")
+	}
+	if age := time.Since(*job.PostedAt); age < 47*time.Hour || age > 49*time.Hour {
+		t.Errorf("PostedAt is %v old, want about 48h", age.Round(time.Minute))
 	}
 }
 
@@ -214,5 +227,154 @@ func TestExtractJobID(t *testing.T) {
 				t.Errorf("extractJobID(%q) = %q, want %q", tt.url, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseRelativeAge(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		text string
+		want time.Duration
+		ok   bool
+	}{
+		{"18m ago", 18 * time.Minute, true},
+		{"19h ago", 19 * time.Hour, true},
+		{"11d ago", 11 * 24 * time.Hour, true},
+		{"30d+ ago", 30 * 24 * time.Hour, true},
+		{"2 weeks ago", 14 * 24 * time.Hour, true},
+		{"1 month ago", 30 * 24 * time.Hour, true},
+		{"Just posted", 0, false},
+		{"", 0, false},
+		{"Listed 3 days ago", 0, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.text, func(t *testing.T) {
+			got := parseRelativeAge(tt.text, now)
+			if !tt.ok {
+				if got != nil {
+					t.Fatalf("expected no timestamp, got %v", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("expected a timestamp")
+			}
+			if age := now.Sub(*got); age != tt.want {
+				t.Errorf("age = %v, want %v", age, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseDateOnly(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	got := parseDateOnly("2026-12-04", now)
+	if got == nil {
+		t.Fatal("expected a timestamp")
+	}
+	if got.Day() != 4 || got.Month() != time.December {
+		t.Errorf("got %v, want 2026-12-04", got)
+	}
+	if parseDateOnly("", now) != nil {
+		t.Error("empty value should give nil")
+	}
+	if parseDateOnly("not a date", now) != nil {
+		t.Error("garbage should give nil")
+	}
+}
+
+func TestWithDateFilter(t *testing.T) {
+	// The cutoff must be covered by the board's own bucket, which is wider when
+	// the requested window sits between two buckets.
+	tests := []struct {
+		name  string
+		board string
+		url   string
+		days  int
+		want  map[string]string
+	}{
+		{
+			name:  "seek uses daterange",
+			board: "seek",
+			url:   "https://www.seek.com.au/jobs?keywords=go",
+			days:  14,
+			want:  map[string]string{"daterange": "14", "keywords": "go"},
+		},
+		{
+			name:  "seek rounds up to the next bucket",
+			board: "seek",
+			url:   "https://www.seek.com.au/jobs?keywords=go",
+			days:  10,
+			want:  map[string]string{"daterange": "14"},
+		},
+		{
+			name:  "indeed uses fromage and keeps existing params",
+			board: "indeed",
+			url:   "https://au.indeed.com/jobs?q=go&sc=0kf%3Aattr%28DSQF7%29%3B",
+			days:  7,
+			want:  map[string]string{"fromage": "7", "q": "go"},
+		},
+		{
+			name:  "indeed caps at its widest bucket",
+			board: "indeed",
+			url:   "https://au.indeed.com/jobs?q=go",
+			days:  30,
+			want:  map[string]string{"fromage": "14"},
+		},
+		{
+			name:  "linkedin uses f_TPR in seconds",
+			board: "linkedin",
+			url:   "https://www.linkedin.com/jobs/search/?keywords=go&f_WT=2",
+			days:  14,
+			want:  map[string]string{"f_TPR": "r1209600", "f_WT": "2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := url.Parse(withDateFilter(tt.url, tt.board, tt.days))
+			if err != nil {
+				t.Fatalf("result is not a URL: %v", err)
+			}
+			for k, want := range tt.want {
+				if have := got.Query().Get(k); have != want {
+					t.Errorf("%s = %q, want %q", k, have, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWithDateFilterDisabledKeepsURL(t *testing.T) {
+	const in = "https://www.seek.com.au/jobs?keywords=go"
+	if out := withDateFilter(in, "seek", 0); out != in {
+		t.Errorf("days=0 should leave the URL alone, got %q", out)
+	}
+}
+
+func TestRecentOnlyDropsStaleAds(t *testing.T) {
+	s := &Scraper{maxAgeDays: 14}
+	old := time.Now().Add(-20 * 24 * time.Hour)
+	fresh := time.Now().Add(-2 * 24 * time.Hour)
+
+	jobs := []*database.Job{
+		{ExternalID: "too-old", PostedAt: &old},
+		{ExternalID: "fresh", PostedAt: &fresh},
+		{ExternalID: "no-date"},
+	}
+
+	kept, dropped := s.recentOnly(jobs)
+	if dropped != 1 {
+		t.Errorf("dropped = %d, want 1", dropped)
+	}
+	if len(kept) != 2 {
+		t.Fatalf("kept = %d, want 2", len(kept))
+	}
+	for _, job := range kept {
+		if job.ExternalID == "too-old" {
+			t.Error("the 20-day-old advert was kept")
+		}
 	}
 }
