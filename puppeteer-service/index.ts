@@ -25,8 +25,44 @@ const PROXY_PASS = process.env.SCAN_PROXY_PASS ?? "";
 // Escape hatch: keep the credentials in .env but browse from the local IP.
 // Useful while a proxy subscription has lapsed, or when the local IP is a
 // residential one that clears a challenge the proxy cannot.
-const PROXY_ENABLED =
+const PROXY_CONFIGURED =
   PROXY_HOST !== "" && (process.env.SCAN_PROXY_ENABLED ?? "true") !== "false";
+
+// Whether the browsers actually go through the proxy. A configured proxy that
+// is down, or whose credentials the provider rejects, is worse than no proxy:
+// every navigation fails with a tunnel error that looks like a site problem.
+// main() probes it once and turns it off if it does not work.
+let useProxy = PROXY_CONFIGURED;
+
+// probeProxy checks the proxy end to end — a CONNECT handshake with the
+// credentials — without needing a browser.
+function probeProxy(timeoutMs = 10_000): Promise<boolean> {
+  const auth = Buffer.from(`${PROXY_USER}:${PROXY_PASS}`).toString("base64");
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+
+    const socket = net.createConnection(PROXY_PORT_NUM, PROXY_HOST, () => {
+      socket.write(
+        `CONNECT api.ipify.org:443 HTTP/1.1\r\n` +
+        `Host: api.ipify.org:443\r\n` +
+        (PROXY_USER ? `Proxy-Authorization: Basic ${auth}\r\n` : "") +
+        `Proxy-Connection: Keep-Alive\r\n\r\n`,
+      );
+    });
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.on("data", (chunk) => {
+      const head = chunk.toString("utf8");
+      if (head.startsWith("HTTP/")) finish(head.includes(" 200"));
+    });
+    socket.on("error", () => finish(false));
+  });
+}
 
 // When true, skip the Google-search step and navigate to LinkedIn directly.
 // Useful when Google blocks the headless browser with a CAPTCHA.
@@ -258,12 +294,12 @@ class BrowserPool {
   constructor(private readonly size: number) {}
 
   async init(): Promise<void> {
-    console.log(`[pool] initialising ${this.size} browser(s)  proxy=${PROXY_ENABLED}  skipGoogle=${SKIP_GOOGLE_SEARCH}`);
+    console.log(`[pool] initialising ${this.size} browser(s)  proxy=${useProxy}  skipGoogle=${SKIP_GOOGLE_SEARCH}`);
     const args = [
       "--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
       "--lang=en-AU", "--accept-lang=en-AU,en",
     ];
-    if (PROXY_ENABLED) {
+    if (useProxy) {
       if (PROXY_USER) {
         // Credentials present: start a local relay that injects Proxy-Authorization
         // into every CONNECT handshake (page.authenticate() is broken in Puppeteer v22).
@@ -974,16 +1010,33 @@ const server = http.createServer(async (req, res) => {
 // Start
 // ---------------------------------------------------------------------------
 
+// Check the proxy before launching anything: a configured proxy that is down or
+// has rejected credentials fails every navigation with a tunnel error, which
+// reads like the job boards blocking us. Falling back to the local IP keeps
+// scanning working and says so out loud.
+if (useProxy) {
+  const ok = await probeProxy();
+  if (!ok) {
+    console.warn(
+      `[proxy] ${PROXY_HOST}:${PROXY_PORT_NUM} did not accept a CONNECT with these credentials — ` +
+      `scanning directly from the local IP instead (set SCAN_PROXY_ENABLED=false to silence this)`,
+    );
+    useProxy = false;
+  } else {
+    console.log(`[proxy] ${PROXY_HOST}:${PROXY_PORT_NUM} reachable and authenticated`);
+  }
+}
+
 await pool.init();
 
-if (PROXY_ENABLED) {
+if (useProxy) {
   const testBrowser = await pool.acquire();
   await testProxyConnectivity(testBrowser);
   await pool.release(testBrowser);
 }
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[puppeteer-service] listening on :${PORT}  proxy=${PROXY_ENABLED}`);
+  console.log(`[puppeteer-service] listening on :${PORT}  proxy=${useProxy}`);
 });
 
 process.on("SIGTERM", async () => {
