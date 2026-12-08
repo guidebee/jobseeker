@@ -208,11 +208,11 @@ func runScan(cmd *cobra.Command, args []string) {
 }
 
 // descriptionBackfillLimit is how many listings get their advert text fetched
-// per scan (SCAN_DESCRIPTION_LIMIT, default 100; 0 disables the step).
+// per scan (SCAN_DESCRIPTION_LIMIT, default 250; 0 disables the step).
 func descriptionBackfillLimit() int {
-	n, err := strconv.Atoi(getEnv("SCAN_DESCRIPTION_LIMIT", "100"))
+	n, err := strconv.Atoi(getEnv("SCAN_DESCRIPTION_LIMIT", "250"))
 	if err != nil || n < 0 {
-		return 100
+		return 250
 	}
 	return n
 }

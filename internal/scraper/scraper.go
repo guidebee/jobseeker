@@ -1022,8 +1022,11 @@ func (s *Scraper) FillMissingDescriptions(userID uint, limit int) (filled int) {
 
 	db := database.GetDB()
 	var jobs []database.Job
+	// Newest first: a scan stores far more adverts than one run can fetch text
+	// for, and the freshest ones are the ones worth scoring this week. Older
+	// leftovers are picked up by later runs.
 	if err := db.Where("user_id = ? AND (description IS NULL OR description = '')", userID).
-		Order("id asc").Limit(limit).Find(&jobs).Error; err != nil {
+		Order("id desc").Limit(limit).Find(&jobs).Error; err != nil {
 		log.Printf("Description backfill: cannot read listings: %v", err)
 		return 0
 	}
