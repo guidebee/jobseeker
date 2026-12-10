@@ -26,8 +26,95 @@ type Client struct {
 func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: baseURL,
-		http:    &http.Client{Timeout: 90 * time.Second},
+		// Rendering a Cloudflare-protected search page can take a while: the
+		// service allows up to 60s for navigation plus up to 30s for a
+		// challenge, so the client must wait longer than either.
+		http: &http.Client{Timeout: 150 * time.Second},
 	}
+}
+
+// RenderedPage is the outcome of rendering a URL in the browser service.
+type RenderedPage struct {
+	HTML     string
+	Title    string
+	FinalURL string
+	// Blocked reports that the site was still showing a bot challenge
+	// (Cloudflare "Just a moment" / "Security Check") when the HTML was taken,
+	// so HTML holds the interstitial, not the job results.
+	Blocked bool
+}
+
+type renderRequest struct {
+	URL                string `json:"url"`
+	ResponseType       string `json:"response_type"`
+	WaitForSelector    string `json:"wait_for_selector,omitempty"`
+	ChallengeTimeoutMS int    `json:"challenge_timeout_ms,omitempty"`
+}
+
+type renderResponse struct {
+	HTML     string `json:"html"`
+	Title    string `json:"title"`
+	FinalURL string `json:"final_url"`
+	Blocked  bool   `json:"blocked"`
+	Error    string `json:"error"`
+}
+
+// FetchPage renders url through the stealth browser and returns the settled
+// HTML. waitSelector is the CSS selector for the content the caller needs; the
+// service waits for it (and for any Cloudflare challenge to clear) before
+// handing the page over. Pass an empty selector to accept the page as soon as
+// no challenge is present.
+//
+// A page that is still behind a bot check comes back with Blocked set and no
+// error, because "the board refused us" is a different outcome from "the
+// service failed" and the caller reports them differently.
+func (c *Client) FetchPage(url, waitSelector string) (*RenderedPage, error) {
+	reqBody := renderRequest{
+		URL:                url,
+		ResponseType:       "html",
+		WaitForSelector:    waitSelector,
+		ChallengeTimeoutMS: 30000,
+	}
+
+	data, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	resp, err := c.http.Post(c.baseURL+"/fetch", "application/json", bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("puppeteer service unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read service response: %w", err)
+	}
+
+	var result renderResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("puppeteer service returned HTTP %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("failed to parse service response: %w", err)
+	}
+	if result.Error != "" {
+		return nil, fmt.Errorf("puppeteer service: %s", result.Error)
+	}
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("puppeteer service returned HTTP %d", resp.StatusCode)
+	}
+	if result.HTML == "" {
+		return nil, fmt.Errorf("puppeteer service returned empty HTML")
+	}
+
+	return &RenderedPage{
+		HTML:     result.HTML,
+		Title:    result.Title,
+		FinalURL: result.FinalURL,
+		Blocked:  result.Blocked,
+	}, nil
 }
 
 type fetchRequest struct {
