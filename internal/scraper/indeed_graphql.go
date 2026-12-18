@@ -150,13 +150,22 @@ func (s *Scraper) scrapeIndeedGraphQL(searchURL string) ([]*database.Job, error)
 		return nil, errors.New("indeed: search URL has no q= keyword")
 	}
 
-	const pageSize = 30
 	hours := 0
 	if s.maxAgeDays > 0 {
 		hours = s.maxAgeDays * 24
 	}
+	jobs, err := s.indeedGraphQLSearch(what, where, 30, hours)
+	if err == nil {
+		log.Printf("Indeed: GraphQL returned %d listing(s) for %q", len(jobs), what)
+	}
+	return jobs, err
+}
+
+// indeedGraphQLSearch runs one jobSearch query. hours > 0 asks Indeed for ads
+// dated within that window.
+func (s *Scraper) indeedGraphQLSearch(what, where string, limit, hours int) ([]*database.Job, error) {
 	payload, err := json.Marshal(map[string]string{
-		"query": buildIndeedGraphQLQuery(what, where, pageSize, hours),
+		"query": buildIndeedGraphQLQuery(what, where, limit, hours),
 	})
 	if err != nil {
 		return nil, err
@@ -233,6 +242,51 @@ func (s *Scraper) scrapeIndeedGraphQL(searchURL string) ([]*database.Job, error)
 		jobs = append(jobs, job)
 	}
 
-	log.Printf("Indeed: GraphQL returned %d listing(s) for %q", len(jobs), what)
 	return jobs, nil
+}
+
+// indeedDescriptionViaSearch fetches advert text for an already-stored listing.
+//
+// The HTML job page is behind a login gate, so there is no per-job endpoint to
+// call. Instead the GraphQL jobSearch is asked for the listing's title (and its
+// location) and the result with the same job key is used. The lookup is done
+// without a date filter: a stored listing may already be past the cutoff.
+func (s *Scraper) indeedDescriptionViaSearch(job *database.Job) (string, error) {
+	key := strings.TrimPrefix(job.ExternalID, "indeed-")
+	if key == job.ExternalID || key == "" {
+		key = indeedJobKey(job.URL)
+	}
+	if key == "" {
+		return "", errors.New("indeed: no job key")
+	}
+
+	where := strings.TrimSpace(job.Location)
+	where = strings.TrimPrefix(where, "Remote in ")
+
+	limit := 30
+	if where == "" {
+		limit = 50 // no location to narrow it with; widen the net
+	}
+	results, err := s.indeedGraphQLSearch(job.Title, where, limit, 0)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range results {
+		if r.ExternalID == "indeed-"+key && r.Description != "" {
+			return r.Description, nil
+		}
+	}
+
+	// Retry once without the location: it is the field most likely to be stale
+	// or spelled differently.
+	if where != "" {
+		if results, err := s.indeedGraphQLSearch(job.Title, "", 50, 0); err == nil {
+			for _, r := range results {
+				if r.ExternalID == "indeed-"+key && r.Description != "" {
+					return r.Description, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("indeed: listing %s not found in a title search", key)
 }

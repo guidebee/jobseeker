@@ -974,8 +974,7 @@ func parseIndeedHTML(html, baseURL string) []*database.Job {
 // ---------------------------------------------------------------------------
 
 const (
-	seekDescriptionSelector   = "div[data-automation='jobAdDetails']"
-	indeedDescriptionSelector = "div.simple-job-description-html"
+	seekDescriptionSelector = "div[data-automation='jobAdDetails']"
 
 	// minAdvertChars is the shortest text worth storing as an advert. It matches
 	// analyzer.MinDescriptionChars; anything shorter is a stub or a failed fetch.
@@ -989,7 +988,9 @@ func (s *Scraper) FetchDescription(job *database.Job) (string, error) {
 	case "seek":
 		return s.fetchHTTPSection(job.URL, seekDescriptionSelector)
 	case "indeed":
-		return s.fetchIndeedDescription(job.URL)
+		// The HTML job page is behind a login gate; look the listing up through
+		// the mobile GraphQL search (by title) instead.
+		return s.indeedDescriptionViaSearch(job)
 	case "linkedin":
 		return s.fetchLinkedInDescription(linkedInJobIDFromExternal(job.ExternalID))
 	default:
@@ -1024,52 +1025,6 @@ func (s *Scraper) fetchHTTPSection(pageURL, selector string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(htmlToText(html)), nil
-}
-
-// fetchIndeedDescription fetches an Indeed job advert.
-//
-// The desktop /viewjob path stays behind a Cloudflare challenge even in a real
-// browser, while the mobile path (/m/viewjob) renders. Indeed also refuses the
-// mobile path to plain HTTP clients, so this needs the browser.
-func (s *Scraper) fetchIndeedDescription(jobURL string) (string, error) {
-	jk := indeedJobKey(jobURL)
-	if jk == "" {
-		return "", fmt.Errorf("no jk= in %s", jobURL)
-	}
-	mobileURL := "https://au.indeed.com/m/viewjob?jk=" + jk
-
-	if s.fetcher != nil {
-		page, err := s.fetcher.FetchPage(mobileURL, indeedDescriptionSelector)
-		if err != nil {
-			return "", err
-		}
-		if page.Blocked {
-			return "", fmt.Errorf("indeed kept a bot challenge open (title %q)", page.Title)
-		}
-		if desc := extractSelectorText(page.HTML, indeedDescriptionSelector); desc != "" {
-			return desc, nil
-		}
-		return "", errors.New("rendered Indeed page had no advert text")
-	}
-
-	return s.fetchHTTPSection(mobileURL, indeedDescriptionSelector)
-}
-
-// extractSelectorText parses html and returns the text of the first match.
-func extractSelectorText(html, selector string) string {
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
-	if err != nil {
-		return ""
-	}
-	section := doc.Find(selector).First()
-	if section.Length() == 0 {
-		return ""
-	}
-	inner, err := section.Html()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(htmlToText(inner))
 }
 
 // indeedJobKey pulls the jk= job key out of an Indeed URL.
@@ -1276,6 +1231,24 @@ func SaveJobs(jobs []*database.Job, userID uint) error {
 		var existing database.Job
 		result := db.Where("external_id = ? AND user_id = ?", job.ExternalID, userID).First(&existing)
 		if result.Error == nil {
+			// A listing stored earlier without advert text can gain it on a later
+			// scan (Indeed's GraphQL now returns it with the search results).
+			// Fill that gap rather than skip it; never overwrite existing text.
+			updates := map[string]interface{}{}
+			if strings.TrimSpace(existing.Description) == "" && strings.TrimSpace(job.Description) != "" {
+				updates["description"] = job.Description
+			}
+			if existing.PostedAt == nil && job.PostedAt != nil {
+				updates["posted_at"] = job.PostedAt
+			}
+			if len(updates) > 0 {
+				if err := db.Model(&existing).Updates(updates).Error; err != nil {
+					log.Printf("Could not update existing job %s: %v", job.Title, err)
+				} else {
+					log.Printf("Filled in details for existing job: %s", job.Title)
+				}
+				continue
+			}
 			log.Printf("Job already exists: %s", job.Title)
 			continue
 		}
