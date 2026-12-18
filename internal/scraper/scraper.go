@@ -821,6 +821,18 @@ func (s *Scraper) ScrapeIndeed(searchURL string) ([]*database.Job, error) {
 	// keeps the page inside the cutoff.
 	searchURL = withDateFilter(searchURL, "indeed", s.maxAgeDays)
 
+	// The mobile app's GraphQL API returns listings with their advert text and
+	// needs no session, so it is tried before HTML: it is the only route that
+	// still yields descriptions, and it also carries the posting date.
+	if jobs, err := s.scrapeIndeedGraphQL(searchURL); err == nil {
+		if len(jobs) > 0 {
+			return s.logAgeFilter(jobs, "Indeed"), nil
+		}
+		log.Printf("Indeed: GraphQL returned no listings for %s", searchURL)
+	} else {
+		log.Printf("Indeed: GraphQL failed (%v) — falling back to the HTML search", err)
+	}
+
 	// Plain HTTP, a few attempts: the challenge is intermittent.
 	var lastErr error
 	const httpAttempts = 3
