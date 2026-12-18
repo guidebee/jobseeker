@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -150,9 +151,15 @@ func boardHeaders(rawURL string) map[string]string {
 	}
 	switch {
 	case strings.Contains(rawURL, "indeed.com"):
-		headers["Referer"] = "https://au.indeed.com/"
-		headers["Origin"] = "https://au.indeed.com"
-		headers["Sec-Fetch-Site"] = "same-origin"
+		// Keep Indeed's headers minimal. Cloudflare refuses a request that claims
+		// to be a same-origin navigation without the history to back it up:
+		// adding Referer, Origin and Sec-Fetch-Site: same-origin to a bare GET
+		// was answered 403 every time, while the same request with just
+		// User-Agent, Accept and Accept-Language returned the results page.
+		return map[string]string{
+			"Accept":          headers["Accept"],
+			"Accept-Language": headers["Accept-Language"],
+		}
 	case strings.Contains(rawURL, "seek.com"):
 		headers["Referer"] = "https://www.seek.com.au/"
 		headers["Origin"] = "https://www.seek.com.au"
@@ -164,6 +171,48 @@ func boardHeaders(rawURL string) map[string]string {
 		headers["Sec-Fetch-Site"] = "none"
 	}
 	return headers
+}
+
+// curlGet performs a GET with the system curl. Cloudflare's bot fingerprinting
+// answers Go's TLS ClientHello with a 403 challenge while accepting curl's from
+// the same address in the same second, so Indeed's plain-HTTP path falls back to
+// curl when the Go client is refused.
+func curlGet(target string) (body, finalURL string, status int, err error) {
+	bin, err := exec.LookPath("curl")
+	if err != nil {
+		return "", "", 0, fmt.Errorf("curl not found: %w", err)
+	}
+
+	tmp, err := os.CreateTemp("", "jobseeker-curl-*.html")
+	if err != nil {
+		return "", "", 0, err
+	}
+	tmp.Close()
+	defer os.Remove(tmp.Name())
+
+	cmd := exec.Command(bin, "-s", "-L", "-m", "45",
+		"-A", browserUA,
+		"-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"-H", "Accept-Language: en-AU,en;q=0.9",
+		"-o", tmp.Name(),
+		"-w", "%{http_code} %{url_effective}",
+		target,
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", "", 0, err
+	}
+
+	parts := strings.SplitN(strings.TrimSpace(string(out)), " ", 2)
+	status, _ = strconv.Atoi(parts[0])
+	if len(parts) > 1 {
+		finalURL = parts[1]
+	}
+	data, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		return "", "", status, err
+	}
+	return string(data), finalURL, status, nil
 }
 
 // httpGet performs a GET with browser-like headers and returns the body, the
@@ -762,47 +811,68 @@ func linkedInJobIDFromExternal(externalID string) string {
 
 // ScrapeIndeed scrapes job listings from Indeed.
 //
-// Indeed answers plain HTTP clients with a Cloudflare "Security Check" page on
-// every search URL, so the browser is the primary transport. Plain HTTP is
-// still tried as a fallback for environments where no browser is configured.
+// Indeed's Cloudflare lets a plain HTTP GET through with minimal headers on most
+// attempts (it may challenge one), which is far cheaper than a browser. When
+// HTTP is refused outright — as it was for a period in December — the browser
+// is the fallback, not the other way round: when HTTP works the headless
+// browser is the one being challenged.
 func (s *Scraper) ScrapeIndeed(searchURL string) ([]*database.Job, error) {
 	// Indeed does not print a per-card date, so its own fromage filter is what
 	// keeps the page inside the cutoff.
 	searchURL = withDateFilter(searchURL, "indeed", s.maxAgeDays)
+
+	// Plain HTTP, a few attempts: the challenge is intermittent.
+	var lastErr error
+	const httpAttempts = 3
+	for attempt := 1; attempt <= httpAttempts; attempt++ {
+		body, _, status, err := s.httpGet(searchURL, nil)
+		if err == nil && status == http.StatusForbidden {
+			// Cloudflare answers Go's TLS fingerprint with a challenge while
+			// accepting curl's from the same address; try curl before giving up.
+			if cb, _, cs, cerr := curlGet(searchURL); cerr == nil && cs == http.StatusOK {
+				log.Printf("Indeed: Go client got HTTP %d, curl got HTTP %d — using curl", status, cs)
+				body, status, err = cb, cs, nil
+			}
+		}
+		switch {
+		case err != nil:
+			lastErr = err
+		case status == http.StatusOK && !looksBlocked(body):
+			jobs := parseIndeedHTML(body, searchURL)
+			if len(jobs) == 0 {
+				// Readable page, nothing matched: an empty result set, not a failure.
+				log.Printf("Indeed: HTTP page had no job cards (empty result or changed markup)")
+			}
+			return s.logAgeFilter(jobs, "Indeed"), nil
+		default:
+			lastErr = fmt.Errorf("HTTP %d", status)
+		}
+
+		if attempt < httpAttempts {
+			wait := time.Duration(attempt*4) * time.Second
+			log.Printf("Indeed: %v — retrying in %s (attempt %d/%d)", lastErr, wait, attempt, httpAttempts)
+			time.Sleep(wait)
+		}
+	}
+	log.Printf("Indeed: plain HTTP failed (%v) — trying the browser", lastErr)
+
 	if s.fetcher != nil {
 		page, err := s.fetcher.FetchPage(searchURL, indeedWaitSelector)
 		switch {
 		case err != nil:
-			log.Printf("Indeed: browser fetch failed (%v) — falling back to plain HTTP", err)
+			log.Printf("Indeed: browser fetch failed: %v", err)
 		case page.Blocked:
-			log.Printf("Indeed: browser kept a bot challenge open (title %q) — falling back to plain HTTP", page.Title)
+			log.Printf("Indeed: browser kept a bot challenge open (title %q)", page.Title)
 		default:
 			jobs := parseIndeedHTML(page.HTML, searchURL)
 			if len(jobs) == 0 {
-				// Rendered fine, nothing matched: treat as an empty result set
-				// rather than a failure.
 				log.Printf("Indeed: rendered page %q has no job cards", page.Title)
 			}
 			return s.logAgeFilter(jobs, "Indeed"), nil
 		}
 	}
 
-	body, _, status, err := s.httpGet(searchURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to visit URL: %w", err)
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("indeed returned HTTP %d (a browser is required: set PUPPETEER_SERVICE_URL)", status)
-	}
-	if looksBlocked(body) {
-		return nil, errors.New("indeed served a bot challenge to the plain HTTP client; enable browser rendering via PUPPETEER_SERVICE_URL")
-	}
-
-	jobs := parseIndeedHTML(body, searchURL)
-	if len(jobs) == 0 {
-		log.Printf("Indeed: HTTP page had no job cards (empty result or changed markup)")
-	}
-	return s.logAgeFilter(jobs, "Indeed"), nil
+	return nil, fmt.Errorf("indeed: %v, and the browser could not get through either", lastErr)
 }
 
 // parseIndeedHTML extracts jobs from an Indeed search results page.
