@@ -209,8 +209,13 @@ func TestSeekScraperWithDebug(t *testing.T) {
 
 	s := NewScraper(1000) // 1 second delay
 
-	// Add debug callbacks before scraping
-	debugCollector := s.newCollector("seek.com.au", "www.seek.com.au")
+	// Add debug callbacks before scraping.
+	// The scraper no longer builds a Colly collector, so this debug harness
+	// creates its own to exercise selectors independently of the scraper.
+	debugCollector := colly.NewCollector(
+		colly.AllowedDomains("seek.com.au", "www.seek.com.au", "au.seek.com"),
+		colly.UserAgent(browserUA),
+	)
 	debugCollector.OnHTML("article[data-testid='job-card']", func(e *colly.HTMLElement) {
 		fmt.Println("\n--- Debug: Found job card ---")
 

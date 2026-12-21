@@ -4,7 +4,7 @@ An intelligent job search automation tool that discovers jobs, analyzes matches 
 
 > **AI Architecture (Cost-Optimised):**
 > - **MiniMax** (`MiniMax-M1`; the M2.x models have been retired by MiniMax) — bulk job analysis (`analyze` command). Fast and cost-effective for processing hundreds of jobs at scale.
-> - **Claude** (`claude-sonnet-4-5`) — document processing only: recruiter JD analysis (`checkjd`), tailored CV generation (`tailorcv`), and cover letter writing. Used selectively where document quality matters most.
+> - **Claude** (`claude-sonnet-5-5`) — document processing only: recruiter JD analysis (`checkjd`), tailored CV generation (`tailorcv`), and cover letter writing. Used selectively where document quality matters most.
 
 ![jobseeker](./images/jobseeker.png)
 
@@ -1744,7 +1744,7 @@ MINIMAX_MODEL=MiniMax-M1     # the default; M2.x models are retired (API error 2
 # Claude API (used for document processing: checkjd, tailorcv, cover letters)
 # Sign up at: https://console.anthropic.com/
 CLAUDE_API_KEY=sk-ant-...
-CLAUDE_MODEL=claude-sonnet-4-5-20250929
+CLAUDE_MODEL=claude-sonnet-5-5
 
 # Optional: Database file path (default: ./jobseeker.db)
 DB_PATH=./jobseeker.db

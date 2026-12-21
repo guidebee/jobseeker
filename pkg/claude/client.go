@@ -12,7 +12,7 @@ import (
 const (
 	APIBaseURL     = "https://api.anthropic.com/v1/messages"
 	APIVersion     = "2023-06-01"
-	DefaultModel   = "claude-sonnet-4-5-20250929"
+	DefaultModel   = "claude-sonnet-5-5"
 	DefaultMaxTokens = 4096
 )
 

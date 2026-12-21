@@ -228,7 +228,7 @@ The application is built for multiple users with complete data isolation:
 **Implementation**:
 - HTTP client with 60s timeout
 - API endpoint: `https://api.anthropic.com/v1/messages`
-- Default model: `claude-sonnet-4-5-20250929`
+- Default model: `claude-sonnet-5-5`
 - Max tokens: 4096
 
 **Headers Required**:
