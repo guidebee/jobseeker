@@ -128,8 +128,10 @@ def publish(settings, storage, code):
     note = {'run': run, 'code': code, 'finished': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), 'receipt': [], 'id': uuid.uuid4().hex}
     if run:
         log = (person / 'runs' / f'{run}.log').read_text('utf-8', 'replace')
-        wanted = re.compile(r'\[jobseeker\] (Found|No new|Digest written|Marking|Step|ERROR)')      # counts and step names, never a title or link
-        note['receipt'] = [f'[run_weekly] log file: runs/{run}.log (in the person folder)'] + [x for x in log.splitlines() if wanted.match(x)][-20:]
+        wanted = re.compile(r'\[jobseeker\] (Found|No new|Digest written|Marking|Step)')      # counts and step names, never a title or link
+        lines = ['[jobseeker] ERROR: the reason is in the log' if x.startswith('[jobseeker] ERROR') else x      # its text could quote anything
+                 for x in log.splitlines() if wanted.match(x) or x.startswith('[jobseeker] ERROR')]
+        note['receipt'] = [f'[run_weekly] log file: runs/{run}.log (in the person folder)'] + lines[-20:]
         pack = io.BytesIO()
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(pack, 'w', zipfile.ZIP_DEFLATED) as out:
             copy = Path(folder, 'jobseeker.db')
@@ -201,8 +203,19 @@ def replace(new, old, tries=20):
             time.sleep(3)
 
 
+def look(path):
+    """(integrity_check's answer, number of jobs) of a database; a Problem when it cannot be read as one."""
+    db = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        return db.execute('pragma integrity_check').fetchone()[0], db.execute('select count(*) from jobs').fetchone()[0]
+    except sqlite3.Error as error:
+        raise Problem(f'{path.name} cannot be read as the job database ({type(error).__name__})') from None
+    finally:
+        db.close()
+
+
 def install(settings, storage, note):
-    """Checks the results completely before the first file is replaced."""
+    """Checks the results completely before the first file is replaced. The database never uses WAL mode, so it is one file."""
     run, person = note['run'], Path(settings['person'])
     if not RUN.fullmatch(run):
         raise Problem('the run has an unexpected name')
@@ -211,38 +224,32 @@ def install(settings, storage, note):
         raise Problem('the results are missing or damaged')
     (person / 'runs').mkdir(parents=True, exist_ok=True)
     allowed = {'jobseeker.db', f'runs/{run}.log', f'runs/digest-{run}.md'}
-    with zipfile.ZipFile(io.BytesIO(pack)) as box:
-        if not {'jobseeker.db', f'runs/{run}.log'} <= set(box.namelist()) <= allowed:
-            raise Problem('the results hold unexpected files')
-        new = person / 'jobseeker.db.new'
-        new.write_bytes(box.read('jobseeker.db'))
-        check = sqlite3.connect(new)
-        try:
-            fine, count = check.execute('pragma integrity_check').fetchone()[0], check.execute('select count(*) from jobs').fetchone()[0]
-        finally:
-            check.close()
-        have = 0
-        if (person / 'jobseeker.db').exists():
-            mine = sqlite3.connect(f"file:{(person / 'jobseeker.db').as_posix()}?mode=ro", uri=True)
-            try:
-                have = mine.execute('select count(*) from jobs').fetchone()[0]
-            finally:
-                mine.close()
+    new, mine = person / 'jobseeker.db.new', person / 'jobseeker.db'
+    try:
+        with zipfile.ZipFile(io.BytesIO(pack)) as box:
+            files = {name: box.read(name) for name in box.namelist() if name in allowed}
+            if not {'jobseeker.db', f'runs/{run}.log'} <= set(box.namelist()) <= allowed:
+                raise Problem('the results hold unexpected files')
+        new.write_bytes(files.pop('jobseeker.db'))
+        (fine, count), have = look(new), look(mine)[1] if mine.exists() else 0
         if fine != 'ok' or count < have:      # jobs are never removed, so fewer jobs means a wrong or empty database
-            new.unlink()
-            raise Problem(f'the new database was refused ({fine}, {count} jobs, {have} here)')
-        for name in sorted(allowed - {'jobseeker.db'}):
-            if name in box.namelist():
-                (person / name).write_bytes(box.read(name))
-        replace(new, person / 'jobseeker.db')
+            raise Problem(f'the new database was refused ({count} jobs, {have} here)')
+        replace(new, mine)
+        for name, content in files.items():
+            (person / name).write_bytes(content)
+    except zipfile.BadZipFile:
+        raise Problem('the results are not a zip file') from None
+    finally:
+        new.unlink(missing_ok=True)
     return count
 
 
 def missed(schedule, last, now):
-    """The start time of a planned run whose results should be here by now, or None. `schedule`: [{"weekday": 0, "from": "2027-01-04"}]"""
+    """The start time of the last planned run whose results should be here by now, or None; also when the PC was off that day.
+    `schedule`: [{"weekday": 0, "from": "2027-01-04"}]"""
     for plan in schedule:
-        start = now.replace(hour=plan.get('hour', 8), minute=0, second=0, microsecond=0)
-        if now.weekday() == plan['weekday'] and start.date().isoformat() >= plan['from'] and now > start + dt.timedelta(hours=5):
+        start = now.replace(hour=plan.get('hour', 8), minute=0, second=0, microsecond=0) - dt.timedelta(days=(now.weekday() - plan['weekday']) % 7)
+        if start.date().isoformat() >= plan['from'] and now > start + dt.timedelta(hours=5):
             if not last or dt.datetime.fromisoformat(last).astimezone(start.tzinfo) < start:
                 return start.isoformat()
     return None

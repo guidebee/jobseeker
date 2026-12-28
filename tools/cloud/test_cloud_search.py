@@ -1,9 +1,12 @@
 """python -m unittest test_cloud_search   (from this folder; uses no network and no real data)"""
 import datetime as dt
+import hashlib
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import cloud_search as c
@@ -76,6 +79,48 @@ class Tests(unittest.TestCase):
         self.store[f'results/{RUN}.zip'] += b'x'
         c.sync(self.b, self.store, self.tell)
         self.assertEqual((self.jobs(), self.told[0][0]), (2, 4))
+
+    def test_a_file_that_is_no_job_database_is_told_once_and_leaves_nothing(self):
+        database(self.pc / 'jobseeker.db', 2)
+        empty = self.cloud / 'empty.db'
+        sqlite3.connect(empty).close()
+        for number, content in enumerate((b'not a database, but long enough to be read as one' * 40, empty.read_bytes(), None)):
+            self.told.clear()
+            self.run_in_cloud()
+            if content is None:
+                pack = b'not a zip file'
+            else:
+                box = io.BytesIO()
+                with zipfile.ZipFile(box, 'w') as out:
+                    out.writestr('jobseeker.db', content)
+                    out.writestr(f'runs/{RUN}.log', 'new')
+                pack = box.getvalue()
+            note = {**json.loads(self.store['latest.json']), 'run': RUN, 'id': str(number), 'sha256': hashlib.sha256(pack).hexdigest()}
+            self.store.update({f'results/{RUN}.zip': pack, 'latest.json': json.dumps(note).encode()})
+            c.sync(self.b, self.store, self.tell)
+            c.sync(self.b, self.store, self.tell)
+            self.assertEqual([code for code, _ in self.told], [4])
+            self.assertEqual(self.jobs(), 2)
+            self.assertEqual(sorted(p.name for p in self.pc.rglob('*')), ['jobseeker.db', 'runs'])
+
+    def test_the_text_of_an_error_stays_in_the_log(self):
+        database(self.cloud / 'jobseeker.db', 1)
+        (self.cloud / 'runs' / f'{RUN}.log').write_text('[jobseeker] ERROR: Secret title https://x\n', 'utf-8')
+        c.publish(self.a, self.store, 1)
+        self.assertNotIn('Secret', self.store['latest.json'].decode())
+        self.assertIn('ERROR: the reason is in the log', self.store['latest.json'].decode())
+
+    def test_the_run_command_finds_its_files(self):
+        tools = Path(c.__file__).resolve().parent.parent
+        text = (tools / 'run_search.sh').read_text('utf-8')
+        self.assertIn('"$HERE/cloud/cloud_search.py" "$HERE/settings/cloud-$1.json" request', text)
+        self.assertTrue((tools / 'cloud' / 'cloud_search.py').exists())
+
+    def test_a_missed_run_is_told_when_the_pc_was_off_that_day(self):
+        self.b['schedule'] = [{'weekday': 0, 'from': '2027-01-04'}]
+        for day in (3, 6, 7):
+            c.sync(self.b, self.store, self.tell, dt.datetime(2027, 1, day, 9, tzinfo=UTC))
+        self.assertEqual([code for code, _ in self.told], [4])
 
     def test_a_smaller_database_is_refused(self):
         database(self.pc / 'jobseeker.db', 9)

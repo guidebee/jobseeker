@@ -15,3 +15,6 @@ Read the notes at the top of that file. The settings files, the certificate and 
 | `live`, `tools` | PC | `live: true` posts the note through `weekly_search.py` in `tools`; otherwise it is only printed |
 
 After a run the cloud's database is the main one: the PC's copy is replaced, so change nothing in it.
+When two runs end before the PC looks, only the newest note is read. Nothing is lost: every database holds all earlier jobs.
+
+`../run_search.sh` asks for a run; it reads `settings/cloud-<person>.json` beside it.
